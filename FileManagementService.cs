@@ -6,12 +6,33 @@ using System.Diagnostics;
 namespace AlexisScreenPro.Services;
 
 /// <summary>
-/// Owns every file-system interaction for capture output. All path handling is
-/// rooted in the fixed Desktop\ASP directory, and file operations are guarded so
-/// Explorer or an antivirus scanner can never crash the app.
+/// Owns every file-system interaction for capture output. Uses an atomic
+/// in-memory snapshot cache backed by write-through updates and a debounced
+/// FileSystemWatcher so UI queries avoid repeated disk enumeration.
 /// </summary>
 public sealed class FileManagementService : DisposableBase, IFileManagementService
 {
+    public const long MinimumValidRecordingBytes = 1024;
+    private static readonly TimeSpan WatcherDebounceWindow = TimeSpan.FromMilliseconds(350);
+
+    private readonly ILogService? _log;
+    private readonly SemaphoreSlim _indexLock = new(1, 1);
+    private readonly object _watcherSync = new();
+
+    private IReadOnlyList<RecordingFileInfo>? _cachedRecordings;
+    private FileSystemWatcher? _watcher;
+    private CancellationTokenSource? _debounceCts;
+
+    public FileManagementService()
+        : this(log: null)
+    {
+    }
+
+    public FileManagementService(ILogService? log)
+    {
+        _log = log;
+    }
+
     public string OutputDirectory => AppPaths.OutputDirectory;
 
     public string LogFilePath => AppPaths.LogFilePath;
@@ -21,6 +42,8 @@ public sealed class FileManagementService : DisposableBase, IFileManagementServi
         ThrowIfDisposed();
         AppPaths.EnsureOutputDirectory();
         CleanupAbandonedPartials();
+        InvalidateRecordingsCache();
+        StartDirectoryWatcher();
     }
 
     public string CreateRecordingFilePath(string? suffix = null)
@@ -47,6 +70,63 @@ public sealed class FileManagementService : DisposableBase, IFileManagementServi
             $"AlexisScreenPro_{stamp}_{Guid.NewGuid():N}{AppConstants.RecordingExtension}");
     }
 
+    /// <summary>
+    /// Write-through cache update invoked when a recording finishes saving so
+    /// the recent recordings list updates immediately without a directory scan.
+    /// </summary>
+    /// <summary>
+    /// Write-through cache update invoked when a recording finishes saving so
+    /// the recent recordings list updates immediately without a directory scan.
+    /// </summary>
+    public void NotifyRecordingSaved(string filePath)
+    {
+        if (IsDisposed || string.IsNullOrWhiteSpace(filePath) || !IsInsideOutputDirectory(filePath))
+        {
+            return;
+        }
+
+        try
+        {
+            var info = new FileInfo(filePath);
+            if (!info.Exists || info.Length < MinimumValidRecordingBytes)
+            {
+                return;
+            }
+
+            var entry = new RecordingFileInfo(
+                info.FullName,
+                info.Name,
+                info.Length,
+                info.LastWriteTimeUtc);
+
+            var existing = Volatile.Read(ref _cachedRecordings);
+            if (existing is null)
+            {
+                return;
+            }
+
+            var updated = new List<RecordingFileInfo>(existing.Count + 1) { entry };
+            foreach (var item in existing)
+            {
+                if (!string.Equals(item.FilePath, entry.FilePath, StringComparison.OrdinalIgnoreCase))
+                {
+                    updated.Add(item);
+                }
+            }
+
+            Volatile.Write(ref _cachedRecordings, updated);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            InvalidateRecordingsCache();
+        }
+    }
+
+    public void InvalidateRecordingsCache()
+    {
+        Volatile.Write(ref _cachedRecordings, null);
+    }
+
     public async Task<IReadOnlyList<RecordingFileInfo>> GetRecentRecordingsAsync(
         int maximumCount = 4,
         CancellationToken cancellationToken = default)
@@ -57,65 +137,38 @@ public sealed class FileManagementService : DisposableBase, IFileManagementServi
             return [];
         }
 
-        var directory = OutputDirectory;
-        if (!Directory.Exists(directory))
+        var snapshot = Volatile.Read(ref _cachedRecordings);
+        if (snapshot is not null)
         {
-            return [];
+            return snapshot.Count <= maximumCount
+                ? snapshot
+                : snapshot.Take(maximumCount).ToArray();
         }
 
-        return await Task.Run<IReadOnlyList<RecordingFileInfo>>(() =>
+        await _indexLock.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
         {
-            var results = new List<RecordingFileInfo>(maximumCount);
-            try
+            snapshot = Volatile.Read(ref _cachedRecordings);
+            if (snapshot is not null)
             {
-                var files = new DirectoryInfo(directory)
-                    .EnumerateFiles("*" + AppConstants.RecordingExtension, SearchOption.TopDirectoryOnly)
-                    .OrderByDescending(file => file.LastWriteTimeUtc);
-
-                foreach (var file in files)
-                {
-                    cancellationToken.ThrowIfCancellationRequested();
-                    if (results.Count >= maximumCount)
-                    {
-                        break;
-                    }
-
-                    try
-                    {
-                        var length = file.Length;
-
-                        // A sub-16 KB MP4 is an encoder fragment, never a capture
-                        // the user can play. Filter before taking the top N so an
-                        // orphaned fragment cannot consume a recent-list slot.
-                        if (length < 16 * 1024)
-                        {
-                            continue;
-                        }
-
-                        results.Add(new RecordingFileInfo(
-                            file.FullName,
-                            file.Name,
-                            length,
-                            file.LastWriteTimeUtc));
-                    }
-                    catch (IOException)
-                    {
-                        // File vanished between enumeration and inspection.
-                    }
-                    catch (UnauthorizedAccessException)
-                    {
-                        // Ignore files we cannot inspect.
-                    }
-                }
-            }
-            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or DirectoryNotFoundException)
-            {
-                // A transient file-system issue should produce an empty list,
-                // not an application failure.
+                return snapshot.Count <= maximumCount
+                    ? snapshot
+                    : snapshot.Take(maximumCount).ToArray();
             }
 
-            return results;
-        }, cancellationToken).ConfigureAwait(false);
+            var rebuilt = await Task.Run(
+                () => ScanDirectorySnapshot(cancellationToken),
+                cancellationToken).ConfigureAwait(false);
+
+            Volatile.Write(ref _cachedRecordings, rebuilt);
+            return rebuilt.Count <= maximumCount
+                ? rebuilt
+                : rebuilt.Take(maximumCount).ToArray();
+        }
+        finally
+        {
+            _indexLock.Release();
+        }
     }
 
     public long GetFileSizeSafe(string filePath)
@@ -163,6 +216,7 @@ public sealed class FileManagementService : DisposableBase, IFileManagementServi
 
         if (!File.Exists(filePath))
         {
+            InvalidateRecordingsCache();
             error = "That recording no longer exists.";
             return false;
         }
@@ -195,6 +249,7 @@ public sealed class FileManagementService : DisposableBase, IFileManagementServi
             if (File.Exists(filePath))
             {
                 File.Delete(filePath);
+                InvalidateRecordingsCache();
             }
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
@@ -204,10 +259,132 @@ public sealed class FileManagementService : DisposableBase, IFileManagementServi
         }
     }
 
-    /// <summary>
-    /// Removes sub-16 KB MP4 fragments that can be left behind when a hardware
-    /// encoder rejects its first frame. These files are never valid captures.
-    /// </summary>
+    private IReadOnlyList<RecordingFileInfo> ScanDirectorySnapshot(CancellationToken cancellationToken)
+    {
+        var directory = OutputDirectory;
+        if (!Directory.Exists(directory))
+        {
+            return [];
+        }
+
+        var results = new List<RecordingFileInfo>();
+        try
+        {
+            var files = new DirectoryInfo(directory)
+                .EnumerateFiles("*" + AppConstants.RecordingExtension, SearchOption.TopDirectoryOnly)
+                .OrderByDescending(file => file.LastWriteTimeUtc);
+
+            foreach (var file in files)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                try
+                {
+                    var length = file.Length;
+                    if (length < MinimumValidRecordingBytes)
+                    {
+                        continue;
+                    }
+
+                    results.Add(new RecordingFileInfo(
+                        file.FullName,
+                        file.Name,
+                        length,
+                        file.LastWriteTimeUtc));
+                }
+                catch (IOException)
+                {
+                    // File vanished between enumeration and inspection.
+                }
+                catch (UnauthorizedAccessException)
+                {
+                    // Ignore files we cannot inspect.
+                }
+            }
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or DirectoryNotFoundException)
+        {
+            _log?.Warn($"Recording directory scan encountered a transient error: {ex.Message}");
+        }
+
+        return results;
+    }
+
+    private void StartDirectoryWatcher()
+    {
+        lock (_watcherSync)
+        {
+            if (_watcher is not null || IsDisposed)
+            {
+                return;
+            }
+
+            try
+            {
+                var watcher = new FileSystemWatcher(OutputDirectory, "*" + AppConstants.RecordingExtension)
+                {
+                    NotifyFilter = NotifyFilters.FileName | NotifyFilters.LastWrite | NotifyFilters.Size,
+                    IncludeSubdirectories = false,
+                    InternalBufferSize = 32 * 1024
+                };
+
+                watcher.Created += OnOutputDirectoryChanged;
+                watcher.Deleted += OnOutputDirectoryChanged;
+                watcher.Renamed += OnOutputDirectoryChanged;
+                watcher.Changed += OnOutputDirectoryChanged;
+                watcher.Error += OnOutputDirectoryWatcherError;
+                watcher.EnableRaisingEvents = true;
+
+                _watcher = watcher;
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException)
+            {
+                _log?.Warn($"FileSystemWatcher could not be started for {OutputDirectory}: {ex.Message}");
+            }
+        }
+    }
+
+    private void OnOutputDirectoryChanged(object sender, FileSystemEventArgs e)
+    {
+        ScheduleDebouncedInvalidation();
+    }
+
+    private void OnOutputDirectoryWatcherError(object sender, ErrorEventArgs e)
+    {
+        // InternalBufferOverflowException means events were dropped under burst I/O;
+        // immediately drop the cached snapshot so the next read reconciles from disk.
+        _log?.Warn($"FileSystemWatcher buffer overflow detected; invalidating recording cache: {e.GetException().Message}");
+        InvalidateRecordingsCache();
+    }
+
+    private void ScheduleDebouncedInvalidation()
+    {
+        if (IsDisposed)
+        {
+            return;
+        }
+
+        var cts = new CancellationTokenSource();
+        Interlocked.Exchange(ref _debounceCts, cts)?.Cancel();
+
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                await Task.Delay(WatcherDebounceWindow, cts.Token).ConfigureAwait(false);
+                InvalidateRecordingsCache();
+            }
+            catch (OperationCanceledException)
+            {
+                // Coalesced into a newer file-system event.
+            }
+            finally
+            {
+                Interlocked.CompareExchange(ref _debounceCts, null, cts);
+                cts.Dispose();
+            }
+        }, CancellationToken.None);
+    }
+
     private void CleanupAbandonedPartials()
     {
         try
@@ -219,7 +396,7 @@ public sealed class FileManagementService : DisposableBase, IFileManagementServi
             {
                 try
                 {
-                    if (new FileInfo(file).Length < 16 * 1024)
+                    if (new FileInfo(file).Length < MinimumValidRecordingBytes)
                     {
                         File.Delete(file);
                     }
@@ -268,4 +445,35 @@ public sealed class FileManagementService : DisposableBase, IFileManagementServi
 
         return string.IsNullOrEmpty(cleaned) ? string.Empty : "_" + cleaned;
     }
-}
+
+    protected override void Dispose(bool disposing)
+    {
+        if (IsDisposed)
+        {
+            return;
+        }
+
+        if (disposing)
+        {
+            Interlocked.Exchange(ref _debounceCts, null)?.Cancel();
+
+            lock (_watcherSync)
+            {
+                if (_watcher is not null)
+                {
+                    _watcher.EnableRaisingEvents = false;
+                    _watcher.Created -= OnOutputDirectoryChanged;
+                    _watcher.Deleted -= OnOutputDirectoryChanged;
+                    _watcher.Renamed -= OnOutputDirectoryChanged;
+                    _watcher.Changed -= OnOutputDirectoryChanged;
+                    _watcher.Error -= OnOutputDirectoryWatcherError;
+                    _watcher.Dispose();
+                    _watcher = null;
+                }
+            }
+
+            _indexLock.Dispose();
+        }
+
+        base.Dispose(disposing);
+    }
