@@ -6,8 +6,8 @@ using System.Text.Json;
 namespace AlexisScreenPro.Services;
 
 /// <summary>
-/// Loads and atomically persists settings. Corrupt JSON falls back to safe
-/// defaults rather than preventing the application from starting.
+/// Loads and atomically persists settings with an in-memory read-through
+/// snapshot and write-deduplication to eliminate redundant WriteThrough I/O.
 /// </summary>
 public sealed class SettingsService : DisposableBase, ISettingsService
 {
@@ -20,6 +20,7 @@ public sealed class SettingsService : DisposableBase, ISettingsService
     private readonly ILogService _log;
     private readonly SemaphoreSlim _gate = new(1, 1);
     private AppSettings _current = AppSettings.CreateDefault();
+    private string? _lastPersistedJson;
 
     public SettingsService(ILogService log)
     {
@@ -41,7 +42,9 @@ public sealed class SettingsService : DisposableBase, ISettingsService
             if (!File.Exists(AppPaths.SettingsFilePath))
             {
                 _log.Info("No settings file found; using first-run defaults.");
-                Volatile.Write(ref _current, AppSettings.CreateDefault());
+                var defaults = AppSettings.CreateDefault();
+                Volatile.Write(ref _current, defaults);
+                Volatile.Write(ref _lastPersistedJson, null);
                 return;
             }
 
@@ -49,7 +52,9 @@ public sealed class SettingsService : DisposableBase, ISettingsService
             var loaded = JsonSerializer.Deserialize<AppSettings>(json, SerializerOptions)
                          ?? AppSettings.CreateDefault();
             loaded.Normalize();
+
             Volatile.Write(ref _current, loaded);
+            Volatile.Write(ref _lastPersistedJson, JsonSerializer.Serialize(loaded, SerializerOptions));
             _log.Info("Settings loaded.");
         }
         catch (OperationCanceledException)
@@ -60,6 +65,7 @@ public sealed class SettingsService : DisposableBase, ISettingsService
         {
             _log.Error("Settings could not be loaded; defaults are in use.", ex);
             Volatile.Write(ref _current, AppSettings.CreateDefault());
+            Volatile.Write(ref _lastPersistedJson, null);
         }
         finally
         {
@@ -77,14 +83,28 @@ public sealed class SettingsService : DisposableBase, ISettingsService
 
         var snapshot = settings.Clone();
         snapshot.Normalize();
+        var json = JsonSerializer.Serialize(snapshot, SerializerOptions);
 
         await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
         var temporaryPath = AppPaths.SettingsFilePath + ".tmp";
 
         try
         {
+            // Write-deduplication: if the normalized payload matches what is already
+            // persisted on disk, update memory/listeners without issuing a WriteThrough flush.
+            if (string.Equals(_lastPersistedJson, json, StringComparison.Ordinal)
+                && File.Exists(AppPaths.SettingsFilePath))
+            {
+                Volatile.Write(ref _current, snapshot);
+                if (notifyListeners)
+                {
+                    SettingsChanged?.Invoke(snapshot.Clone());
+                }
+
+                return;
+            }
+
             AppPaths.EnsureSettingsDirectory();
-            var json = JsonSerializer.Serialize(snapshot, SerializerOptions);
 
             await using (var stream = new FileStream(
                              temporaryPath,
@@ -100,8 +120,10 @@ public sealed class SettingsService : DisposableBase, ISettingsService
             }
 
             File.Move(temporaryPath, AppPaths.SettingsFilePath, overwrite: true);
+            _lastPersistedJson = json;
             Volatile.Write(ref _current, snapshot);
             _log.Info("Settings saved.");
+
             if (notifyListeners)
             {
                 SettingsChanged?.Invoke(snapshot.Clone());
