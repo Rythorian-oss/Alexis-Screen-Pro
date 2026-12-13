@@ -1,6 +1,7 @@
 using AlexisScreenPro.Core;
 using AlexisScreenPro.Interfaces;
 using AlexisScreenPro.Models;
+using Microsoft.Win32;
 using ScreenRecorderLib;
 using System.Diagnostics;
 using AspRecordingFailedEventArgs = AlexisScreenPro.Models.RecordingFailedEventArgs;
@@ -24,11 +25,21 @@ namespace AlexisScreenPro.Services;
 /// </summary>
 public sealed class ScreenRecorderService : DisposableBase, IRecordingService
 {
+    private const long MinimumValidRecordingBytes = FileManagementService.MinimumValidRecordingBytes;
+    private const string AudioCatalogCacheKey = "audio:devices:catalog";
+
     private static readonly TimeSpan StopCompletionTimeout = TimeSpan.FromSeconds(20);
     private static readonly TimeSpan HardwareFailureRetryWindow = TimeSpan.FromSeconds(4);
+    private static readonly CacheEntryPolicy AudioCatalogCachePolicy = new()
+    {
+        AbsoluteExpiration = TimeSpan.FromSeconds(45),
+        SlidingExpiration = TimeSpan.FromSeconds(20)
+    };
 
     private readonly ILogService _log;
     private readonly IFileManagementService _files;
+    private readonly IApplicationCache _cache;
+    private readonly bool _ownsCache;
     private readonly SemaphoreSlim _gate = new(1, 1);
     private readonly object _sync = new();
 
@@ -52,9 +63,28 @@ public sealed class ScreenRecorderService : DisposableBase, IRecordingService
     private RecordingStopReason _stopReason = RecordingStopReason.Manual;
 
     public ScreenRecorderService(ILogService log, IFileManagementService files)
+        : this(log, files, new ApplicationCache(capacity: 32), ownsCache: true)
     {
-        _log = log;
-        _files = files;
+    }
+
+    public ScreenRecorderService(ILogService log, IFileManagementService files, IApplicationCache cache)
+        : this(log, files, cache, ownsCache: false)
+    {
+    }
+
+    private ScreenRecorderService(
+        ILogService log,
+        IFileManagementService files,
+        IApplicationCache cache,
+        bool ownsCache)
+    {
+        _log = log ?? throw new ArgumentNullException(nameof(log));
+        _files = files ?? throw new ArgumentNullException(nameof(files));
+        _cache = cache ?? throw new ArgumentNullException(nameof(cache));
+        _ownsCache = ownsCache;
+
+        SystemEvents.PowerModeChanged += SystemEvents_OnPowerModeChanged;
+        SystemEvents.DisplaySettingsChanged += SystemEvents_OnDisplaySettingsChanged;
     }
 
     public RecordingState State
@@ -79,6 +109,23 @@ public sealed class ScreenRecorderService : DisposableBase, IRecordingService
     public event EventHandler<AspRecordingFailedEventArgs>? RecordingFailed;
 
     public event EventHandler<RecordingWarningEventArgs>? WarningRaised;
+
+    public void InvalidateAudioDeviceCache()
+    {
+        if (IsDisposed)
+        {
+            return;
+        }
+
+        try
+        {
+            _cache.Remove(AudioCatalogCacheKey);
+        }
+        catch (ObjectDisposedException)
+        {
+            // Ignore late system broadcast during service shutdown.
+        }
+    }
 
     public async Task StartAsync(
         RecordingRequest request,
@@ -119,6 +166,12 @@ public sealed class ScreenRecorderService : DisposableBase, IRecordingService
 
             Directory.CreateDirectory(directory);
 
+            AudioDeviceCatalog? audioCatalog = null;
+            if (request.CaptureAudio && (request.CaptureSystemAudio || request.CaptureMicrophone))
+            {
+                audioCatalog = await GetAudioDevicesAsync(cancellationToken).ConfigureAwait(false);
+            }
+
             lock (_sync)
             {
                 _request = request;
@@ -142,7 +195,7 @@ public sealed class ScreenRecorderService : DisposableBase, IRecordingService
                 $"hardware={request.UseHardwareEncoding}, audio={request.CaptureAudio}, path={request.OutputPath}");
 
             await Task.Run(
-                () => StartRecorderCore(request, request.UseHardwareEncoding),
+                () => StartRecorderCore(request, request.UseHardwareEncoding, audioCatalog),
                 CancellationToken.None).ConfigureAwait(false);
             StartProgressLoop();
         }
@@ -183,8 +236,9 @@ public sealed class ScreenRecorderService : DisposableBase, IRecordingService
             _stopReason = reason;
         }
 
-        Recorder? recorder;
+        Recorder? recorder = null;
         TaskCompletionSource<bool>? signal;
+        bool fallbackActive;
 
         // Hold the operation gate only long enough to transition state. Waiting
         // for finalization outside the gate allows a pending software-encoder
@@ -202,7 +256,12 @@ public sealed class ScreenRecorderService : DisposableBase, IRecordingService
 
             lock (_sync)
             {
-                recorder = _recorder;
+                fallbackActive = _fallbackInProgress;
+                if (!fallbackActive)
+                {
+                    recorder = _recorder;
+                }
+
                 signal = _completionSignal;
             }
         }
@@ -212,7 +271,7 @@ public sealed class ScreenRecorderService : DisposableBase, IRecordingService
         }
 
         _log.Info($"Stopping capture ({reason}).");
-        if (recorder is not null)
+        if (!fallbackActive && recorder is not null)
         {
             try
             {
@@ -240,10 +299,19 @@ public sealed class ScreenRecorderService : DisposableBase, IRecordingService
         }
     }
 
-    public async Task<AudioDeviceCatalog> GetAudioDevicesAsync(CancellationToken cancellationToken = default)
+    public Task<AudioDeviceCatalog> GetAudioDevicesAsync(CancellationToken cancellationToken = default)
     {
         ThrowIfDisposed();
-        return await Task.Run(() =>
+        return _cache.GetOrCreateAsync(
+            AudioCatalogCacheKey,
+            EnumerateAudioDevicesCoreAsync,
+            AudioCatalogCachePolicy,
+            cancellationToken);
+    }
+
+    private Task<AudioDeviceCatalog> EnumerateAudioDevicesCoreAsync(CancellationToken cancellationToken)
+    {
+        return Task.Run(() =>
         {
             var loopback = new List<AudioDeviceInfo>();
             var microphones = new List<AudioDeviceInfo>();
@@ -287,10 +355,13 @@ public sealed class ScreenRecorderService : DisposableBase, IRecordingService
                 LoopbackDevices = loopback,
                 MicrophoneDevices = microphones
             };
-        }, cancellationToken).ConfigureAwait(false);
+        }, cancellationToken);
     }
 
-    private void StartRecorderCore(RecordingRequest request, bool useHardwareEncoding)
+    private void StartRecorderCore(
+        RecordingRequest request,
+        bool useHardwareEncoding,
+        AudioDeviceCatalog? audioCatalog)
     {
         Recorder? recorder = null;
         var recordingSources = new List<RecordingSourceBase>();
@@ -298,7 +369,12 @@ public sealed class ScreenRecorderService : DisposableBase, IRecordingService
 
         try
         {
-            var options = BuildOptions(request, useHardwareEncoding, recordingSources, audioSources);
+            var options = BuildOptions(
+                request,
+                useHardwareEncoding,
+                audioCatalog,
+                recordingSources,
+                audioSources);
             recorder = Recorder.CreateRecorder(options);
 
             recorder.OnRecordingComplete += Recorder_OnRecordingComplete;
@@ -374,6 +450,7 @@ public sealed class ScreenRecorderService : DisposableBase, IRecordingService
     private RecorderOptions BuildOptions(
         RecordingRequest request,
         bool useHardwareEncoding,
+        AudioDeviceCatalog? audioCatalog,
         List<RecordingSourceBase> recordingSources,
         List<AudioSourceBase> audioSources)
     {
@@ -383,7 +460,7 @@ public sealed class ScreenRecorderService : DisposableBase, IRecordingService
         var display = new DisplayRecordingSource(mainDisplay)
         {
             IsCursorCaptureEnabled = request.CaptureCursor,
-            IsBorderRequired = false
+            IsBorderRequired = OperatingSystem.IsWindowsVersionAtLeast(10, 0, 22000)
         };
 
         recordingSources.Add(display);
@@ -392,7 +469,7 @@ public sealed class ScreenRecorderService : DisposableBase, IRecordingService
         {
             if (request.CaptureSystemAudio)
             {
-                var loopback = ResolveLoopbackSource(request.SystemAudioDeviceName);
+                var loopback = ResolveLoopbackSource(request.SystemAudioDeviceName, audioCatalog);
                 if (loopback is not null)
                 {
                     loopback.IsAudioCaptureEnabled = true;
@@ -407,7 +484,7 @@ public sealed class ScreenRecorderService : DisposableBase, IRecordingService
 
             if (request.CaptureMicrophone)
             {
-                var microphone = ResolveMicrophoneSource(request.MicrophoneDeviceName);
+                var microphone = ResolveMicrophoneSource(request.MicrophoneDeviceName, audioCatalog);
                 if (microphone is not null)
                 {
                     microphone.IsAudioCaptureEnabled = true;
@@ -443,14 +520,14 @@ public sealed class ScreenRecorderService : DisposableBase, IRecordingService
                 Encoder = new H264VideoEncoder
                 {
                     EncoderProfile = H264Profile.Main,
-                    BitrateMode = H264BitrateControlMode.UnconstrainedVBR
+                    BitrateMode = H264BitrateControlMode.CBR
                 },
                 Framerate = request.FrameRate,
                 Bitrate = request.BitrateBitsPerSecond,
                 Quality = 82,
                 IsHardwareEncodingEnabled = useHardwareEncoding,
-                IsMp4FastStartEnabled = true,
-                IsFixedFramerate = true,
+                IsMp4FastStartEnabled = false,
+                IsFixedFramerate = false,
                 IsLowLatencyEnabled = false,
                 IsThrottlingDisabled = false,
                 IsFragmentedMp4Enabled = false
@@ -473,14 +550,41 @@ public sealed class ScreenRecorderService : DisposableBase, IRecordingService
         };
     }
 
-    private LoopbackAudioSource? ResolveLoopbackSource(string? requestedDeviceName)
+    private LoopbackAudioSource? ResolveLoopbackSource(
+        string? requestedDeviceName,
+        AudioDeviceCatalog? audioCatalog)
     {
         try
         {
-            var devices = Recorder.GetSystemAudioLoopbackDevices();
+            if (audioCatalog is not null)
+            {
+                var cachedDevices = audioCatalog.LoopbackDevices;
+                if (!string.IsNullOrWhiteSpace(requestedDeviceName))
+                {
+                    var requested = cachedDevices.FirstOrDefault(device =>
+                        string.Equals(device.DeviceName, requestedDeviceName, StringComparison.OrdinalIgnoreCase));
+
+                    if (requested is not null)
+                    {
+                        return new LoopbackAudioSource(requested.DeviceName);
+                    }
+
+                    InvalidateAudioDeviceCache();
+                    RaiseWarning("The selected system audio device is offline; using the Windows default instead.");
+                }
+
+                var cachedDefault = cachedDevices.FirstOrDefault(device => device.IsDefault)
+                                    ?? cachedDevices.FirstOrDefault();
+
+                return cachedDefault is not null
+                    ? new LoopbackAudioSource(cachedDefault.DeviceName)
+                    : LoopbackAudioSource.Default;
+            }
+
+            var liveDevices = Recorder.GetSystemAudioLoopbackDevices();
             if (!string.IsNullOrWhiteSpace(requestedDeviceName))
             {
-                var requested = devices.FirstOrDefault(device =>
+                var requested = liveDevices.FirstOrDefault(device =>
                     string.Equals(device.DeviceName, requestedDeviceName, StringComparison.OrdinalIgnoreCase));
 
                 if (requested is not null)
@@ -491,11 +595,11 @@ public sealed class ScreenRecorderService : DisposableBase, IRecordingService
                 RaiseWarning("The selected system audio device is offline; using the Windows default instead.");
             }
 
-            var defaultDevice = devices.FirstOrDefault(device => device.IsDefaultDevice)
-                                ?? devices.FirstOrDefault();
+            var liveDefault = liveDevices.FirstOrDefault(device => device.IsDefaultDevice)
+                              ?? liveDevices.FirstOrDefault();
 
-            return defaultDevice is not null
-                ? new LoopbackAudioSource(defaultDevice.DeviceName)
+            return liveDefault is not null
+                ? new LoopbackAudioSource(liveDefault.DeviceName)
                 : LoopbackAudioSource.Default;
         }
         catch (Exception ex)
@@ -505,14 +609,41 @@ public sealed class ScreenRecorderService : DisposableBase, IRecordingService
         }
     }
 
-    private CaptureAudioSource? ResolveMicrophoneSource(string? requestedDeviceName)
+    private CaptureAudioSource? ResolveMicrophoneSource(
+        string? requestedDeviceName,
+        AudioDeviceCatalog? audioCatalog)
     {
         try
         {
-            var devices = Recorder.GetSystemAudioCaptureDevices();
+            if (audioCatalog is not null)
+            {
+                var cachedDevices = audioCatalog.MicrophoneDevices;
+                if (!string.IsNullOrWhiteSpace(requestedDeviceName))
+                {
+                    var requested = cachedDevices.FirstOrDefault(device =>
+                        string.Equals(device.DeviceName, requestedDeviceName, StringComparison.OrdinalIgnoreCase));
+
+                    if (requested is not null)
+                    {
+                        return new CaptureAudioSource(requested.DeviceName);
+                    }
+
+                    InvalidateAudioDeviceCache();
+                    RaiseWarning("The selected microphone is offline; using the Windows default instead.");
+                }
+
+                var cachedDefault = cachedDevices.FirstOrDefault(device => device.IsDefault)
+                                    ?? cachedDevices.FirstOrDefault();
+
+                return cachedDefault is not null
+                    ? new CaptureAudioSource(cachedDefault.DeviceName)
+                    : CaptureAudioSource.Default;
+            }
+
+            var liveDevices = Recorder.GetSystemAudioCaptureDevices();
             if (!string.IsNullOrWhiteSpace(requestedDeviceName))
             {
-                var requested = devices.FirstOrDefault(device =>
+                var requested = liveDevices.FirstOrDefault(device =>
                     string.Equals(device.DeviceName, requestedDeviceName, StringComparison.OrdinalIgnoreCase));
 
                 if (requested is not null)
@@ -523,11 +654,11 @@ public sealed class ScreenRecorderService : DisposableBase, IRecordingService
                 RaiseWarning("The selected microphone is offline; using the Windows default instead.");
             }
 
-            var defaultDevice = devices.FirstOrDefault(device => device.IsDefaultDevice)
-                                ?? devices.FirstOrDefault();
+            var liveDefault = liveDevices.FirstOrDefault(device => device.IsDefaultDevice)
+                              ?? liveDevices.FirstOrDefault();
 
-            return defaultDevice is not null
-                ? new CaptureAudioSource(defaultDevice.DeviceName)
+            return liveDefault is not null
+                ? new CaptureAudioSource(liveDefault.DeviceName)
                 : CaptureAudioSource.Default;
         }
         catch (Exception ex)
@@ -740,7 +871,7 @@ public sealed class ScreenRecorderService : DisposableBase, IRecordingService
                 return;
             }
 
-            retry = ShouldFallBackToSoftware(error);
+            retry = ShouldFallBackToSoftware();
             if (retry)
             {
                 _fallbackInProgress = true;
@@ -767,7 +898,7 @@ public sealed class ScreenRecorderService : DisposableBase, IRecordingService
             CancellationToken.None);
     }
 
-    private bool ShouldFallBackToSoftware(string error)
+    private bool ShouldFallBackToSoftware()
     {
         if (_stopRequested
             || _softwareFallbackAttempted
@@ -778,16 +909,7 @@ public sealed class ScreenRecorderService : DisposableBase, IRecordingService
         }
 
         var elapsed = _clock?.Elapsed ?? TimeSpan.Zero;
-        if (elapsed > HardwareFailureRetryWindow)
-        {
-            return false;
-        }
-
-        var normalized = error.ToLowerInvariant();
-        return normalized.Contains("encoder", StringComparison.Ordinal)
-               || normalized.Contains("0xc00d36b5", StringComparison.Ordinal)
-               || normalized.Contains("hardware", StringComparison.Ordinal)
-               || normalized.Contains("callee", StringComparison.Ordinal);
+        return elapsed <= HardwareFailureRetryWindow;
     }
 
     private async Task RetryWithSoftwareAsync(Recorder failedRecorder, string hardwareError)
@@ -814,6 +936,11 @@ public sealed class ScreenRecorderService : DisposableBase, IRecordingService
                 shouldAbort = _stopRequested;
                 signal = _completionSignal;
                 failedPath = _activeFilePath;
+                if (shouldAbort)
+                {
+                    _terminalHandled = true;
+                    _fallbackInProgress = false;
+                }
             }
 
             if (shouldAbort)
@@ -829,7 +956,7 @@ public sealed class ScreenRecorderService : DisposableBase, IRecordingService
             if (!string.IsNullOrWhiteSpace(failedPath))
             {
                 var partialSize = _files.GetFileSizeSafe(failedPath);
-                if (partialSize < 16 * 1024)
+                if (partialSize < MinimumValidRecordingBytes)
                 {
                     _files.TryDeletePartialFile(failedPath);
                     SchedulePartialCleanup(failedPath);
@@ -843,6 +970,12 @@ public sealed class ScreenRecorderService : DisposableBase, IRecordingService
                 UseHardwareEncoding = false,
                 AutoStopAfter = _request.AutoStopAfter
             };
+
+            AudioDeviceCatalog? audioCatalog = null;
+            if (retryRequest.CaptureAudio && (retryRequest.CaptureSystemAudio || retryRequest.CaptureMicrophone))
+            {
+                audioCatalog = await GetAudioDevicesAsync(CancellationToken.None).ConfigureAwait(false);
+            }
 
             lock (_sync)
             {
@@ -860,7 +993,7 @@ public sealed class ScreenRecorderService : DisposableBase, IRecordingService
             SetState(RecordingState.Starting);
             ReportTransientStatus("Switching to software encoder…");
             await Task.Run(
-                () => StartRecorderCore(retryRequest, useHardwareEncoding: false),
+                () => StartRecorderCore(retryRequest, useHardwareEncoding: false, audioCatalog),
                 CancellationToken.None).ConfigureAwait(false);
             StartProgressLoop();
         }
@@ -898,9 +1031,31 @@ public sealed class ScreenRecorderService : DisposableBase, IRecordingService
         try
         {
             await Task.Run(() => CleanupRecorder(recorder), CancellationToken.None).ConfigureAwait(false);
+
+            var size = await WaitForFlushedFileSizeAsync(path).ConfigureAwait(false);
+            if (size < MinimumValidRecordingBytes)
+            {
+                _log.Error($"Capture finalized with an empty or incomplete file ({size} bytes): {path}");
+                _files.TryDeletePartialFile(path);
+                SchedulePartialCleanup(path);
+                SetState(RecordingState.Idle);
+
+                var message = "The capture finished, but no video frames were written to disk. Check capture-engine.log in Desktop\\ASP.";
+                Raise(
+                    RecordingFailed,
+                    new AspRecordingFailedEventArgs(message, path),
+                    nameof(RecordingFailed));
+                signal?.TrySetResult(false);
+                return;
+            }
+
+            if (_files is FileManagementService concreteFileService)
+            {
+                concreteFileService.NotifyRecordingSaved(path);
+            }
+
             SetState(RecordingState.Idle);
 
-            var size = _files.GetFileSizeSafe(path);
             var result = new RecordingResult
             {
                 FilePath = path,
@@ -925,6 +1080,29 @@ public sealed class ScreenRecorderService : DisposableBase, IRecordingService
                 nameof(RecordingFailed));
             signal?.TrySetResult(false);
         }
+    }
+
+    private async Task<long> WaitForFlushedFileSizeAsync(string path)
+    {
+        if (string.IsNullOrWhiteSpace(path))
+        {
+            return 0;
+        }
+
+        long previousSize = 0;
+        for (var attempt = 0; attempt < 8; attempt++)
+        {
+            var currentSize = _files.GetFileSizeSafe(path);
+            if (currentSize >= MinimumValidRecordingBytes && currentSize == previousSize)
+            {
+                return currentSize;
+            }
+
+            previousSize = currentSize;
+            await Task.Delay(150).ConfigureAwait(false);
+        }
+
+        return _files.GetFileSizeSafe(path);
     }
 
     private async Task FinalizeFailureAsync(
@@ -952,7 +1130,7 @@ public sealed class ScreenRecorderService : DisposableBase, IRecordingService
                 _fallbackInProgress = false;
             }
 
-            if (!string.IsNullOrWhiteSpace(path) && _files.GetFileSizeSafe(path) < 16 * 1024)
+            if (!string.IsNullOrWhiteSpace(path) && _files.GetFileSizeSafe(path) < MinimumValidRecordingBytes)
             {
                 _files.TryDeletePartialFile(path);
                 SchedulePartialCleanup(path);
@@ -982,6 +1160,7 @@ public sealed class ScreenRecorderService : DisposableBase, IRecordingService
             }
 
             _terminalHandled = true;
+            _fallbackInProgress = false;
             signal = _completionSignal;
             recorder = _recorder;
         }
@@ -1102,6 +1281,19 @@ public sealed class ScreenRecorderService : DisposableBase, IRecordingService
         }
     }
 
+    private void SystemEvents_OnPowerModeChanged(object sender, PowerModeChangedEventArgs e)
+    {
+        if (e.Mode is PowerModes.Resume or PowerModes.StatusChange)
+        {
+            InvalidateAudioDeviceCache();
+        }
+    }
+
+    private void SystemEvents_OnDisplaySettingsChanged(object? sender, EventArgs e)
+    {
+        InvalidateAudioDeviceCache();
+    }
+
     private bool IsCurrentRecorder(object? sender)
     {
         if (sender is not Recorder recorder)
@@ -1219,6 +1411,9 @@ public sealed class ScreenRecorderService : DisposableBase, IRecordingService
 
         if (disposing)
         {
+            SystemEvents.PowerModeChanged -= SystemEvents_OnPowerModeChanged;
+            SystemEvents.DisplaySettingsChanged -= SystemEvents_OnDisplaySettingsChanged;
+
             try
             {
                 CancelProgressLoop();
@@ -1267,6 +1462,11 @@ public sealed class ScreenRecorderService : DisposableBase, IRecordingService
                 signal?.TrySetResult(false);
                 progressCts?.Dispose();
                 _gate.Dispose();
+
+                if (_ownsCache)
+                {
+                    _cache.Dispose();
+                }
             }
             catch (Exception ex)
             {
