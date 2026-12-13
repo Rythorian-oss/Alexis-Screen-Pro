@@ -1,11 +1,8 @@
 # Alexis Screen Pro
 
-**Created by: Justin L. Ross, Cobalt Glassmorphism screen recording for Windows.** A full-screen H.264 capture studio that lives in the notification area, records system audio and microphone in sync, auto-stops on a timer, and saves every MP4 directly to `Desktop\ASP`.
+**Cobalt Glassmorphism screen recording for Windows.** A full-screen H.264 capture studio that lives in the notification area, records system audio and microphone in sync, auto-stops on a timer, and saves every MP4 directly to `Desktop\ASP`.
 
 Built with C# 13 on **.NET 9** and WPF, with a custom acrylic window host, a hand-built cobalt design system, and a background capture engine that never blocks the UI thread.
-
-<img width="820" height="720" alt="settings-preview" src="https://github.com/user-attachments/assets/8cac2dcd-bae6-4dfb-8dbe-14cb63330d69" />
-<img width="460" height="720" alt="widget-preview" src="https://github.com/user-attachments/assets/3fef8a16-167b-4980-99c5-2565499d8e6f" />
 
 ---
 
